@@ -15,6 +15,57 @@ native-host/                ↑ 该二进制的完整源码与构建配置（见
 > `native-host/` 提供 `bin/win32/MoeKoeIsland.exe` 的全部源码与 PyInstaller 配置，
 > 其编译结果与仓库内二进制的内嵌字节码逐项一致，便于审核与复现构建。
 
+## v1.7.26 重点（启动初期引发 explorer 卡顿/桌面重置：跨进程交互降频）
+
+**需求**（2026-12-02）：「启动的时候它不正常了，卡了一下就重置桌面」——
+Windows 事件日志实锤 explorer.exe 两次 `AppHangXProcB1`（21:16:35 / 21:19:52），
+均发生在组件/播放器启动后 27~29 秒；挂起窗口期内组件 heartbeat 同步停摆（跨进程互等特征）。
+
+### 排除项
+
+- 组件对 explorer 无同步 `SendMessage`（仅 `FindWindowW`，不泵消息，安全）；
+- 单实例锁双路径实测正常（双击 → exit 43 看门狗停止；播放器 native host → standby 等待接管）；
+- v1.7.25 歌词兜底代码当日零触发，与本案无关。
+
+### 三个真实风险点 → 全部降频/异步化
+
+| 风险点 | 原行为 | v1.7.26 |
+|---|---|---|
+| 周期置顶声明 | `follow`（500ms poll）每次、`tick` 每 ~2s **无条件** `SetWindowPos(HWND_TOPMOST)`（跨进程同步，explorer/DWM 参与） | 仅 TOPMOST 样式丢失立即补；低频检查 + ~2min 兜底重提（频率降 95%+） |
+| 日志落盘 | 每条 `log()` 同步开文件写盘，鼠标轮询日志刷屏 | 内存队列 + 后台线程聚合写盘（主线程零磁盘 IO）；FATAL/UNCAUGHT 同步落盘；`tb release miss` 节流 1s |
+| 会话缓存 | `tick` 主线程同步 `json.dump` + 写 `last_session.json` | 丢后台线程落盘 |
+
+### 验收
+
+- 新组件随播放器 native host 自动拉起，heartbeat 连续、歌词正常（49 行）；
+- explorer 在此前必挂的启动后 30 秒窗口及后续运行中**零挂起事件**，同一 explorer 实例持续存活。
+
+## v1.7.25 重点（其他用户歌词空白：播放器本地 REST 兜底）
+
+**需求**：「有用户反馈更新之后歌词没法使用了，看了一下好像是 API 问题」。
+
+### 根因
+
+歌词链路依赖播放器 Electron 端的酷狗 API 层；部分用户播放器为原版，API 返回
+空歌词（或错误文本被当歌名推送），组件端 `lines=0` 后歌词区长期空白。
+
+### 修法：组件端兜底（`_kg_fetch_krc` + 空歌词分支）
+
+播放器下发音歌词列表（`lines=0`）时，延迟 3 秒（给播放器自愈窗口）经后台线程：
+
+1. 取 `last_session.json` 中当前歌曲 hash，同歌校验防止切歌错位；
+2. 走播放器**本地 REST**：`http://127.0.0.1:6520/search/lyric?hash=<h>` →
+   `candidates[0]` → `/lyric?id=&accesskey=&fmt=krc&decode=true` → `decodeContent`；
+3. KRC 文本清理 BOM（`\ufeff`）后交给现有 `parse_krc(raw, translation=True)` 解析回填。
+
+仅访问本机播放器接口，不新增任何第三方请求。
+
+### 验收（`test_fallback_unit.py`）
+
+- KRC BOM 清理、`parse_krc` 解析、多行歌词歌曲实测全 PASS；
+- 本机播放器带 API 补丁（歌词正常）触发不了空歌词分支，兜底逻辑由单测覆盖。
+
+
 ## v1.7.24 重点（拖到屏幕右侧「右边陷进去」根治：空帧预夹）
 
 **需求**（2026-10-10）：「那个灵动岛拖到右侧的时候右边直接陷进去了，你帮我修正一下」

@@ -19,7 +19,7 @@ v1.4.5 修复：SMTC 调用不再每次新建 event loop（旧写法在「调用
 并重试，解决「第一次打开 MoeKoe 时三键按不动」。
 """
 
-import sys, os, json, time, base64, re, math, threading, socket, ctypes, ctypes.wintypes as wt, urllib.request
+import sys, os, json, time, base64, re, math, threading, socket, ctypes, ctypes.wintypes as wt, urllib.request, urllib.parse
 import asyncio          # SMTC worker 常驻 loop 用（见 smtc_control）
 from PyQt5.QtWidgets import (QApplication, QWidget, QMenu, QAction, QSystemTrayIcon,
                              QDialog, QLabel, QCheckBox, QComboBox, QSpinBox,
@@ -30,7 +30,7 @@ from PyQt5.QtGui import (QPainter, QColor, QPixmap, QPainterPath, QTransform,
                          QImage, QFont, QFontMetrics, QFontMetricsF, QLinearGradient, QPen, QPolygonF,
                          QBrush, QIcon)
 
-APP_VERSION = '1.7.24'
+APP_VERSION = '1.7.26'
 APP_NAME    = 'MoeKoeIsland'
 
 # ---- v1.4.9：WM_NCHITTEST 命中测试（把「哪里可点」交给操作系统逐点回答）----
@@ -227,12 +227,58 @@ DEFAULT_CFG = {
     'tray_hint_shown': False,       # 首次启动时提示「已缩到托盘」
 }
 
-def log(msg):
+def log(msg, sync=False):
+    """v1.7.26：默认异步写盘（后台线程聚合 flush），主线程零磁盘 IO。
+    排查背景：explorer 两次 AppHangXProcB1（21:16:35 / 21:19:52）期间组件主线程
+    heartbeat 同步停摆 —— 高频同步文件 IO 是主线程响应变慢的真实负担之一。
+    sync=True 用于崩溃/FATAL 等必须落盘的关键日志。"""
+    line = time.strftime('[%m-%d %H:%M:%S] ') + str(msg) + '\n'
+    if sync:
+        try:
+            with open(DEBUG_F, 'a', encoding='utf-8') as f:
+                f.write(line)
+        except Exception:
+            pass
+        return
+    global _LOG_THREAD
     try:
-        with open(DEBUG_F, 'a', encoding='utf-8') as f:
-            f.write(time.strftime('[%m-%d %H:%M:%S] ') + str(msg) + '\n')
+        if _LOG_THREAD is None:
+            _LOG_THREAD = threading.Thread(target=_log_writer, daemon=True, name='log-writer')
+            _LOG_THREAD.start()
     except Exception:
         pass
+    with _LOG_Q_LOCK:
+        _LOG_Q.append(line)
+
+_LOG_Q = []
+_LOG_Q_LOCK = threading.Lock()
+_LOG_THREAD = None
+
+def _log_writer():
+    while True:
+        batch = None
+        with _LOG_Q_LOCK:
+            if _LOG_Q:
+                batch = _LOG_Q[:]
+                _LOG_Q.clear()
+        if batch:
+            try:
+                with open(DEBUG_F, 'a', encoding='utf-8') as f:
+                    f.write(''.join(batch))
+            except Exception:
+                pass
+        else:
+            time.sleep(0.15)
+
+_LOG_T = {}
+
+def logt(key, msg, every=1.0):
+    """v1.7.26：节流日志 —— 同名 key 在 every 秒内只记一次。
+    「tb release miss」等鼠标轮询日志此前每次松手判定都写盘。"""
+    now = time.time()
+    if now - _LOG_T.get(key, 0.0) >= every:
+        _LOG_T[key] = now
+        log(msg)
 
 def load_cfg():
     try:
@@ -763,6 +809,14 @@ class PlayerState:
                 self.lines = []
                 self.has_lyrics = False
                 self.lyric_hold = False      # v1.7.22：明确无歌词 → 解冻（显示歌名）
+            # ⭐ v1.7.25 歌词兜底：歌曲有效但没带歌词 —— 播放器侧歌词 API 失效
+            #    （酷狗接口变动 / dfid 未注册 20018 / 网络）时的自救：按 hash 走
+            #    播放器本地 REST(/search/lyric + /lyric) 拉歌词，失败再直连酷狗公开域名。
+            if changed and isinstance(song, dict) and song \
+                    and not (isinstance(raw, str) and raw.strip()):
+                _kg_lyric_fallback_async(song)
+            elif isinstance(raw, list) and not raw and isinstance(song, dict) and song:
+                _kg_lyric_fallback_async(song)
             if changed:
                 n = len(self.lines)
                 if n != getattr(self, '_logged_n', -1):
@@ -822,6 +876,115 @@ def parse_krc(text, translation=True):
         lines_out.append((start, start + max(dur, 1), body, trans, chars))
     lines_out.sort(key=lambda x: x[0])
     return lines_out
+
+# ---------------- v1.7.25 歌词兜底（API 失效自救） ----------------
+# 背景（用户群反馈）：播放器侧歌词 API 失效（酷狗接口变动/dfid 未注册 20018/网络抖动）
+# 时，WS 的 `lyrics` 帧只带歌不带词 → 组件永远无歌词可显示。本兜底按歌曲 hash
+# 自主拉词：优先走播放器本地 REST（/search/lyric + /lyric，kugoumusicapi 完整
+# 签名链路，实测 fmt=krc&decode=true 返回的 decodeContent 与 parse_krc 直接兼容），
+# 失败再直连酷狗公开歌词域名（无签名，尽力而为）。
+# 防护：延迟 1.5s 触发（给播放器正常歌词包让路）、歌已换/词已到则放弃、
+#       per-hash 防重入 + 失败 60s 冷却、全程不抛异常不影响主链路。
+_KG_FB = {'inflight': set(), 'fail': {}}
+_KG_FB_LOCK = threading.Lock()
+
+def _kg_http_json(path, timeout=6):
+    req = urllib.request.Request('http://127.0.0.1:6520' + path,
+                                 headers={'User-Agent': 'MoeKoeIsland/' + APP_VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8', 'replace'))
+
+def _kg_fetch_krc(h):
+    """返回 KRC/LRC 文本或 None。两层：本地 REST → 酷狗公开域名。"""
+    # 第一层：播放器本地 REST（渲染端同款参数：search 只传 hash）
+    try:
+        s = _kg_http_json('/search/lyric?hash=' + urllib.parse.quote(h))
+        cands = s.get('candidates') or []
+        if s.get('status') == 200 and cands:
+            c = cands[0]
+            d = _kg_http_json('/lyric?id=%s&accesskey=%s&fmt=krc&decode=true'
+                              % (urllib.parse.quote(str(c.get('id') or '')),
+                                 urllib.parse.quote(str(c.get('accesskey') or ''))))
+            if d.get('status') == 200 and d.get('decodeContent'):
+                return d['decodeContent']
+    except Exception as e:
+        log('kg fallback local rest fail: %r' % e)
+    # 第二层：直连酷狗公开歌词域名（尽力而为）
+    try:
+        u = 'https://lyrics.kugou.com/v1/search?hash=%s&man=no&lrctxt=1' % urllib.parse.quote(h)
+        req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0',
+                                                 'Referer': 'https://www.kugou.com/'})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            s = json.loads(r.read().decode('utf-8', 'replace'))
+        cands = (s.get('data') or {}).get('candidates') or []
+        if cands:
+            c = cands[0]
+            q = urllib.parse.urlencode({'ver': 1, 'fmt': 'lrc', 'charset': 'utf8',
+                                        'id': c.get('id') or '',
+                                        'accesskey': c.get('accesskey') or '',
+                                        'client': 'pc', 'decoded': 'false'})
+            req2 = urllib.request.Request('https://lyrics.kugou.com/download?' + q,
+                                          headers={'User-Agent': 'Mozilla/5.0',
+                                                   'Referer': 'https://www.kugou.com/'})
+            with urllib.request.urlopen(req2, timeout=6) as r:
+                d = json.loads(r.read().decode('utf-8', 'replace'))
+            b64 = (d.get('data') or {}).get('content') or ''
+            if b64:
+                return base64.b64decode(b64).decode('utf-8', 'replace')
+    except Exception as e:
+        log('kg fallback direct fail: %r' % e)
+    return None
+
+def _kg_lyric_fallback_async(song, delay=1.5):
+    h = (song.get('hash') or song.get('playHash') or '')
+    h = h.strip() if isinstance(h, str) else ''
+    if not h:
+        return
+    gen = STATE.song_gen
+
+    def run():
+        time.sleep(delay)
+        # 延迟后复核：播放器歌词已到 / 歌已换 → 放弃（避免晚到覆盖）
+        with STATE.lock:
+            if STATE.has_lyrics or STATE.song_gen != gen:
+                return
+        with _KG_FB_LOCK:
+            if h in _KG_FB['inflight']:
+                return
+            if time.time() - _KG_FB['fail'].get(h, 0.0) < 60.0:
+                return
+            _KG_FB['inflight'].add(h)
+        try:
+            txt = _kg_fetch_krc(h)
+            if txt:
+                txt = txt.lstrip('﻿')      # 酷狗 decodeContent 可能带 BOM（实测）
+                txt = txt.strip()
+            if not txt:
+                with _KG_FB_LOCK:
+                    _KG_FB['fail'][h] = time.time()
+                log('lyrics fallback: no lyric found (hash=%s…)' % h[:10])
+                return
+            lines = parse_krc(txt, translation=True)
+            applied = False
+            with STATE.lock:
+                if not STATE.has_lyrics and STATE.song_gen == gen and lines:
+                    STATE.lines = lines
+                    STATE.has_lyrics = True
+                    STATE.control_gen += 1
+                    STATE.lyric_hold = False
+                    applied = True
+            if applied:
+                log('lyrics fallback applied: lines=%d (hash=%s…)' % (len(lines), h[:10]))
+                STATE.save_session()
+        except Exception as e:
+            with _KG_FB_LOCK:
+                _KG_FB['fail'][h] = time.time()
+            log('lyrics fallback fail: %r (hash=%s…)' % (e, h[:10]))
+        finally:
+            with _KG_FB_LOCK:
+                _KG_FB['inflight'].discard(h)
+
+    threading.Thread(target=run, daemon=True).start()
 
 def current_line(lines, t_ms):
     if not lines:
@@ -2011,9 +2174,20 @@ class Island(QWidget):
     def tick(self):
         self._fcount = getattr(self, '_fcount', 0) + 1
         if self._fcount % 120 == 0:
-            # 周期性重新声明置顶，防止被其他窗口压住
-            ctypes.windll.user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0,
-                                              0x0001 | 0x0002 | 0x0010)
+            # 周期性重新声明置顶，防止被其他窗口压住。
+            # v1.7.26：SetWindowPos 是跨进程同步操作（explorer/DWM 参与排 z-order），
+            # 每 ~2s 无条件调一次是 explorer 挂起的帮凶之一。改为：
+            #   - 每 ~14.4s（%900）才检查一次
+            #   - 仅在 TOPMOST 样式被摘掉时立即补声明
+            #   - 每 ~2min（%7500）兜底重提一次（防 exstyle 未变但 z-order 被顶掉）
+            _reclaim = (self._fcount % 900 == 0) or (self._fcount % 7500 == 0)
+            if _reclaim:
+                _hwnd = int(self.winId())
+                _u = ctypes.windll.user32
+                _get = getattr(_u, 'GetWindowLongPtrW', _u.GetWindowLongW)
+                if self._fcount % 7500 == 0 or not (_get(_hwnd, -20) & 0x8):
+                    _u.SetWindowPos(_hwnd, -1, 0, 0, 0, 0,
+                                    0x0001 | 0x0002 | 0x0010)
         # 滚动时钟：只在播放中按真实 dt 推进（暂停冻结），每刻仅一次
         _now = time.time()
         _dt = (_now - getattr(self, '_marq_last', _now)) * 1000.0
@@ -2029,13 +2203,15 @@ class Island(QWidget):
         self._marq_set_text(_c[2] if _c else None)   # 换句 → 相位归零
         if STATE.is_playing:
             self._marq_t = getattr(self, '_marq_t', 0.0) + _dt
-        # 周期性把「上次播放会话」落盘（每 ~16s 一次，独立于退出路径——
+        # 周期性把「上次播放会话」落盘（每 ~8s 一次，独立于退出路径——
         # 强杀/看门狗重启/断电都不会丢缓存）。内部还有 3s 节流。
+        # v1.7.26：丢到后台线程写 —— 歌词几百行时 json.dump+写盘可达几十 ms，
+        # 此前在主线程 tick 里同步做，是消息泵卡顿的来源之一。
         if self._fcount % 480 == 0:
-            if STATE.is_playing:
-                STATE.save_session(force=True)   # 播放中：进度一直在动，强制存
-            else:
-                STATE.save_session()
+            threading.Thread(
+                target=lambda: (STATE.save_session(force=True) if STATE.is_playing
+                                else STATE.save_session()),
+                daemon=True, name='save-session').start()
         if STATE.is_playing:
             # 封面旋转角：按真实 dt 推进（33ms 时代写死 +1.2°，改 16ms 会快一倍）
             self.angle = (self.angle + 1.2 * (_dt / 33.0)) % 360
@@ -3209,9 +3385,18 @@ class TaskbarWidget(QWidget):
             self._ensure_owned(tray)
             if self.x() != gx or self.y() != gy:
                 self.move(gx, gy)
-            # 周期重申置顶：owner 关系保证不被任务栏盖住
-            ctypes.windll.user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0,
-                                              0x0001 | 0x0002 | 0x0010)
+            # 周期重申置顶：owner 关系保证不被任务栏盖住。
+            # v1.7.26：follow 由 500ms poll 驱动，此前每次都无条件 SetWindowPos
+            # （跨进程同步操作，explorer/DWM 参与）→ 主线程与 explorer 互等的高危点。
+            # 改为每 ~15s 检查一次，TOPMOST 丢失立即补；每 ~2min 兜底重提。
+            self._tbf_count = getattr(self, '_tbf_count', 0) + 1
+            if self._tbf_count % 30 == 0:
+                _hwnd = int(self.winId())
+                _u = ctypes.windll.user32
+                _get = getattr(_u, 'GetWindowLongPtrW', _u.GetWindowLongW)
+                if self._tbf_count % 240 == 0 or not (_get(_hwnd, -20) & 0x8):
+                    _u.SetWindowPos(_hwnd, -1, 0, 0, 0, 0,
+                                    0x0001 | 0x0002 | 0x0010)
         except Exception as e:
             log('tb follow fail: %r' % e)
 
@@ -3686,7 +3871,8 @@ class TaskbarWidget(QWidget):
                 taskbar_button_control(cmd)
         else:
             # v1.4.7 可观测性：松手既没落在按钮上、也没有可回退的按下按钮
-            log('tb release miss (h=-1, press_btn=%s)' % self.press_btn)
+            # v1.7.26：节流（鼠标在任务栏滑动/点击时此分支每帧触发，刷盘太凶）
+            logt('tb_rel_miss', 'tb release miss (h=-1, press_btn=%s)' % self.press_btn)
         self.press_btn = -1
         self._drag_armed = False
         self._press_at = None
@@ -5341,7 +5527,7 @@ def main():
     try:
         import traceback as _tb
         def _excepthook(t, v, tb):
-            log('UNCAUGHT %s:\n%s' % (t.__name__, ''.join(_tb.format_exception(t, v, tb))))
+            log('UNCAUGHT %s:\n%s' % (t.__name__, ''.join(_tb.format_exception(t, v, tb))), sync=True)
             sys.__excepthook__(t, v, tb)
         sys.excepthook = _excepthook
         from PyQt5.QtCore import qInstallMessageHandler
@@ -5400,7 +5586,7 @@ def main():
         os._exit(EXIT_SHUTDOWN if os.environ.get('MOEKOE_SUPERVISED') else 0)
     except Exception:
         import traceback
-        log('FATAL:\n' + traceback.format_exc())
+        log('FATAL:\n' + traceback.format_exc(), sync=True)
         raise
 
 if __name__ == '__main__':
